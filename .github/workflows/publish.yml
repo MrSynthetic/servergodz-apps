@@ -2,6 +2,7 @@
 # Triggered by `sgz app publish|promote|withdraw`. The signed OSTree repository
 # lives on the `repo` branch, which GitHub Pages serves as-is.
 name: publish
+run-name: "${{ inputs.operation }} ${{ inputs.app }}${{ inputs.release }} ${{ inputs.operation != 'promote' && inputs.channel || 'to stable' }}"
 on:
   workflow_dispatch:
     inputs:
