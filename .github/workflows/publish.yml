@@ -1,0 +1,96 @@
+# Signs and publishes ServerGodz marketplace apps (Flatpak) to GitHub Pages.
+# Triggered by `sgz app publish|promote|withdraw`. The signed OSTree repository
+# lives on the `repo` branch, which GitHub Pages serves as-is.
+name: publish
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: publish, promote or withdraw
+        required: true
+        type: choice
+        options: [publish, promote, withdraw]
+      release:
+        description: upload release tag (publish)
+        required: false
+      channel:
+        description: beta or stable (publish, withdraw)
+        required: false
+        default: beta
+      app:
+        description: app id (promote, withdraw)
+        required: false
+
+permissions:
+  contents: write
+
+# One writer at a time: every operation rewrites the signed summary.
+concurrency:
+  group: servergodz-apps-repo
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    env:
+      OPERATION: ${{ inputs.operation }}
+      RELEASE: ${{ inputs.release }}
+      CHANNEL: ${{ inputs.channel }}
+      APP: ${{ inputs.app }}
+      GH_TOKEN: ${{ github.token }}
+      REPO_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+    steps:
+      - name: Validate inputs
+        run: |
+          case "$OPERATION" in publish|promote|withdraw) ;; *) echo "bad operation" >&2; exit 2;; esac
+          [[ -z "$CHANNEL" || "$CHANNEL" =~ ^(beta|stable)$ ]] || { echo "bad channel" >&2; exit 2; }
+          [[ -z "$APP" || "$APP" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_-]*){2,}$ ]] || { echo "bad app id" >&2; exit 2; }
+          [[ -z "$RELEASE" || "$RELEASE" =~ ^upload/[A-Za-z0-9_.-]+/[0-9A-Za-z.+~-]+/[0-9]{14}$ ]] || { echo "bad release tag" >&2; exit 2; }
+      - uses: actions/checkout@v4
+        with:
+          path: tools
+      - name: Check out the signed repository branch
+        run: |
+          if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" repo >/dev/null; then
+            git clone --quiet --branch repo --single-branch "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" site
+          else
+            mkdir site && git -C site init --quiet -b repo
+            git -C site remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+      - name: Install Flatpak tooling
+        run: sudo apt-get update -q && sudo apt-get install -y -q flatpak ostree gnupg
+      - name: Import the signing key
+        env:
+          SGZ_GPG_PRIVATE_KEY: ${{ secrets.SGZ_GPG_PRIVATE_KEY }}
+          SGZ_GPG_KEY_ID: ${{ secrets.SGZ_GPG_KEY_ID }}
+        run: |
+          [[ -n "$SGZ_GPG_PRIVATE_KEY" && -n "$SGZ_GPG_KEY_ID" ]] || { echo "Set the SGZ_GPG_PRIVATE_KEY and SGZ_GPG_KEY_ID secrets (sgz keygen)" >&2; exit 2; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"; install -d -m 0700 "$GNUPGHOME"
+          printf '%s\n' "$SGZ_GPG_PRIVATE_KEY" | gpg --batch --import
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "SGZ_GPG_KEY_ID=$SGZ_GPG_KEY_ID" >> "$GITHUB_ENV"
+      - name: Run the operation
+        run: |
+          sgz() { tools/sgz/sgz --policy tools/policy.json "$@" --gpg-homedir "$GNUPGHOME" --gpg-key "$SGZ_GPG_KEY_ID"; }
+          [[ -f site/config ]] || sgz repo init site --url "$REPO_URL"
+          case "$OPERATION" in
+            publish)
+              mkdir -p "$RUNNER_TEMP/upload"
+              gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern '*.flatpak' --dir "$RUNNER_TEMP/upload"
+              set -- "$RUNNER_TEMP"/upload/*.flatpak
+              [[ $# -eq 1 && -f "$1" ]] || { echo "release must contain exactly one .flatpak" >&2; exit 2; }
+              sgz repo add site "$1" --channel "$CHANNEL" | tee "$RUNNER_TEMP/result.json" ;;
+            promote) sgz repo promote site "$APP" | tee "$RUNNER_TEMP/result.json" ;;
+            withdraw) sgz repo withdraw site "$APP" --channel "$CHANNEL" | tee "$RUNNER_TEMP/result.json" ;;
+          esac
+      - name: Publish to GitHub Pages
+        run: |
+          cd site
+          touch .nojekyll
+          git add -A
+          git -c user.name="ServerGodz publisher" -c user.email="apps@servergodz.co.uk" commit --quiet -m "$OPERATION: $(cat "$RUNNER_TEMP/result.json")"
+          git push --quiet origin repo
+      - name: Record the result on the upload
+        if: inputs.operation == 'publish'
+        run: |
+          gh release edit "$RELEASE" --repo "$GITHUB_REPOSITORY" --notes "Published: $(cat "$RUNNER_TEMP/result.json")"

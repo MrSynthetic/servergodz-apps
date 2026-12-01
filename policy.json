@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "comment": "What a ServerGodz marketplace Flatpak may ask for. Checked when publishing (sgz) and again on the device before install. Anything not listed is refused.",
+  "architecture": "x86_64",
+  "channels": ["beta", "stable"],
+  "maxBundleBytes": 2147483648,
+  "appIdPattern": "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_-]*){2,}$",
+  "reservedAppIdPrefixes": ["org.freedesktop.", "org.gnome.Platform", "org.kde.Platform", "org.flatpak."],
+  "runtimes": {
+    "org.freedesktop.Platform": ["24.08", "25.08"],
+    "org.gnome.Platform": ["49", "50"],
+    "org.kde.Platform": ["6.9", "6.10"]
+  },
+  "context": {
+    "shared": ["network", "ipc"],
+    "sockets": ["wayland", "fallback-x11", "pulseaudio"],
+    "devices": ["dri", "input"],
+    "features": [],
+    "filesystems": ["xdg-download", "xdg-music:ro", "xdg-videos:ro", "xdg-pictures:ro"],
+    "persistent": [".var"]
+  },
+  "busPolicy": {
+    "session": {
+      "allowedNames": ["org.freedesktop.Notifications", "org.freedesktop.portal.*", "org.mpris.MediaPlayer2.*"],
+      "ownPattern": "^(org\\.mpris\\.MediaPlayer2\\.)?{appId}(\\..*)?$"
+    },
+    "system": {
+      "allowedNames": []
+    }
+  },
+  "forbiddenMetadataGroups": ["Extra Data"],
+  "requireMetainfo": true
+}

@@ -1,0 +1,308 @@
+#!/usr/bin/python3
+"""sgz: publish native Linux apps (Flatpak bundles) to the ServerGodz marketplace.
+
+Operator commands (run on your workstation):
+  sgz app check BUNDLE                 inspect a .flatpak bundle against the policy
+  sgz app publish BUNDLE [--channel beta]
+                                       upload to GitHub and run the signing workflow
+  sgz app promote APP_ID               copy the current beta build to stable
+  sgz app withdraw APP_ID --channel C  mark an app end-of-life so devices remove it
+  sgz keygen DIR                       create the repository signing key
+
+Repository commands (run by the signing workflow; need the private key):
+  sgz repo init DIR --url URL --gpg-homedir H --gpg-key K
+  sgz repo add DIR BUNDLE --channel C --gpg-homedir H --gpg-key K
+  sgz repo promote DIR APP_ID --gpg-homedir H --gpg-key K
+  sgz repo withdraw DIR APP_ID --channel C --gpg-homedir H --gpg-key K
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sgz_policy  # noqa: E402
+
+APPS_REPO_ENV = "SGZ_APPS_REPO"
+WORKFLOW = "publish.yml"
+
+
+class SgzError(Exception):
+    pass
+
+
+def run(*args: str, capture: bool = True, check: bool = True, env: dict | None = None) -> str:
+    result = subprocess.run(args, capture_output=capture, text=True, check=False, env=env)
+    if check and result.returncode:
+        detail = (result.stderr or result.stdout or "").strip() if capture else ""
+        raise SgzError(f"{' '.join(args[:3])} failed: {detail}")
+    return result.stdout if capture else ""
+
+
+def require(*tools: str) -> None:
+    missing = [tool for tool in tools if not shutil.which(tool)]
+    if missing:
+        raise SgzError(f"missing required tools: {', '.join(missing)}")
+
+
+# ---------------------------------------------------------------- inspection
+
+def import_bundle(bundle: Path, workdir: Path) -> tuple[Path, str]:
+    """Import a bundle into a throwaway archive repo and return (repo, ref)."""
+    repo = workdir / "inspect"
+    run("ostree", "init", "--mode=archive-z2", f"--repo={repo}")
+    run("flatpak", "build-import-bundle", "--no-update-summary", str(repo), str(bundle))
+    refs = [r for r in run("ostree", "refs", f"--repo={repo}").split() if r.startswith("app/")]
+    if len(refs) != 1:
+        raise SgzError(f"bundle must contain exactly one application, found {refs or 'none'}")
+    return repo, refs[0]
+
+
+def ostree_paths(repo: Path, ref: str) -> set[str]:
+    out = run("ostree", "ls", "-R", "-C", f"--repo={repo}", ref, "/")
+    # Columns: mode uid gid size checksum path [-> target]
+    return {line.split()[5] for line in out.splitlines() if len(line.split()) >= 6}
+
+
+def inspect(bundle: Path, policy: dict, workdir: Path) -> tuple[dict, list[str], Path]:
+    require("ostree", "flatpak")
+    problems: list[str] = []
+    size = bundle.stat().st_size
+    if size > policy["maxBundleBytes"]:
+        problems.append(f"bundle is {size} bytes; the limit is {policy['maxBundleBytes']}")
+    repo, ref = import_bundle(bundle, workdir)
+    metadata = run("ostree", "cat", f"--repo={repo}", ref, "/metadata")
+    info, metadata_problems = sgz_policy.check_metadata(metadata, ref, policy)
+    problems += metadata_problems
+    if info is None:
+        return {"ref": ref}, problems, repo
+    metainfo_path = f"/files/share/metainfo/{info.app_id}.metainfo.xml"
+    metainfo = subprocess.run(["ostree", "cat", f"--repo={repo}", ref, metainfo_path], capture_output=True, text=True)
+    if metainfo.returncode:
+        if policy.get("requireMetainfo", True):
+            problems.append(f"bundle has no {metainfo_path[len('/files'):]} (needed for the store listing)")
+    else:
+        details, metainfo_problems = sgz_policy.parse_metainfo(metainfo.stdout, info.app_id)
+        problems += metainfo_problems
+        info.name, info.summary, info.version = details.get("name", ""), details.get("summary", ""), details.get("version", "")
+    # The store listing and the launcher tile come from these files; flatpak-builder
+    # produces all three for any app with a desktop file, icon and metainfo.
+    listing = ostree_paths(repo, ref)
+    if f"/export/share/applications/{info.app_id}.desktop" not in listing:
+        problems.append(f"bundle exports no {info.app_id}.desktop launcher")
+    if not any(p.startswith("/export/share/icons/hicolor/") and Path(p).stem == info.app_id for p in listing):
+        problems.append(f"bundle exports no hicolor icon named {info.app_id}")
+    catalogs = (f"/files/share/app-info/xmls/{info.app_id}.xml.gz", f"/files/share/swcatalog/xml/{info.app_id}.xml.gz")
+    if not any(path in listing for path in catalogs):
+        problems.append(f"bundle has no compiled AppStream catalog at {catalogs[0][len('/files'):]} "
+                        f"(build with flatpak-builder, or: appstreamcli compose --origin={info.app_id} --image-format=png …)")
+    result = info.as_dict()
+    result["bundleBytes"] = size
+    return result, problems, repo
+
+
+def cmd_app_check(args: argparse.Namespace) -> int:
+    policy = sgz_policy.load_policy(args.policy)
+    with tempfile.TemporaryDirectory(prefix="sgz-") as tmp:
+        info, problems, _ = inspect(Path(args.bundle), policy, Path(tmp))
+    report = {"app": info, "approved": not problems, "problems": problems}
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"{info.get('name') or info.get('id', '?')} {info.get('version', '')}  ({info.get('ref')})")
+        for key, values in sorted(info.get("permissions", {}).items()):
+            print(f"  {key}: {', '.join(values) or '-'}")
+        if problems:
+            print("REFUSED:")
+            for problem in problems:
+                print(f"  - {problem}")
+        else:
+            print("APPROVED for the ServerGodz marketplace")
+    return 0 if not problems else 1
+
+
+# ---------------------------------------------------------------- repository
+
+def gpg_args(args: argparse.Namespace) -> list[str]:
+    return [f"--gpg-sign={args.gpg_key}", f"--gpg-homedir={args.gpg_homedir}"]
+
+
+def update_repo(args: argparse.Namespace) -> None:
+    run("flatpak", "build-update-repo", *gpg_args(args), "--title=ServerGodz Apps",
+        "--generate-static-deltas", "--prune", "--prune-depth=3", str(args.repo))
+
+
+def cmd_repo_init(args: argparse.Namespace) -> int:
+    require("ostree", "flatpak", "gpg")
+    repo = Path(args.repo)
+    if not (repo / "config").exists():
+        run("ostree", "init", "--mode=archive-z2", f"--repo={repo}")
+    key = subprocess.run(["gpg", f"--homedir={args.gpg_homedir}", "--export", args.gpg_key], capture_output=True, check=True).stdout
+    if not key:
+        raise SgzError("signing key not found in the GPG home directory")
+    url = args.url.rstrip("/") + "/"
+    (repo / "servergodz.flatpakrepo").write_text(
+        "[Flatpak Repo]\nTitle=ServerGodz Apps\n"
+        f"Url={url}\nHomepage=https://servergodz.co.uk/\n"
+        f"GPGKey={base64.b64encode(key).decode()}\n"
+    )
+    update_repo(args)
+    print(f"Repository ready at {repo}")
+    return 0
+
+
+def app_ref(app_id: str, channel: str, policy: dict) -> str:
+    if channel not in policy["channels"]:
+        raise SgzError(f"channel must be one of {', '.join(policy['channels'])}")
+    if not re.fullmatch(policy["appIdPattern"], app_id):
+        raise SgzError(f"invalid app id {app_id!r}")
+    return f"app/{app_id}/{policy['architecture']}/{channel}"
+
+
+def cmd_repo_add(args: argparse.Namespace) -> int:
+    policy = sgz_policy.load_policy(args.policy)
+    with tempfile.TemporaryDirectory(prefix="sgz-") as tmp:
+        info, problems, inspect_repo = inspect(Path(args.bundle), policy, Path(tmp))
+        if problems:
+            raise SgzError("bundle refused by policy:\n  - " + "\n  - ".join(problems))
+        target = app_ref(info["id"], args.channel, policy)
+        subject = f"{info['id']} {info['version']} ({args.channel})"
+        run("flatpak", "build-commit-from", *gpg_args(args), f"--src-repo={inspect_repo}",
+            f"--src-ref={info['ref']}", f"--subject={subject}", "--no-update-summary", str(args.repo), target)
+    update_repo(args)
+    print(json.dumps({"published": target, "version": info["version"]}))
+    return 0
+
+
+def cmd_repo_promote(args: argparse.Namespace) -> int:
+    policy = sgz_policy.load_policy(args.policy)
+    source, target = app_ref(args.app_id, "beta", policy), app_ref(args.app_id, "stable", policy)
+    if source not in run("ostree", "refs", f"--repo={args.repo}").split():
+        raise SgzError(f"{args.app_id} has no beta build to promote")
+    run("flatpak", "build-commit-from", *gpg_args(args), f"--src-ref={source}",
+        f"--subject=Promote {args.app_id} to stable", "--no-update-summary", str(args.repo), target)
+    update_repo(args)
+    print(json.dumps({"promoted": target}))
+    return 0
+
+
+def cmd_repo_withdraw(args: argparse.Namespace) -> int:
+    policy = sgz_policy.load_policy(args.policy)
+    ref = app_ref(args.app_id, args.channel, policy)
+    run("flatpak", "build-commit-from", *gpg_args(args), f"--src-ref={ref}",
+        f"--end-of-life={args.reason}", f"--subject=Withdraw {args.app_id}", "--no-update-summary", str(args.repo), ref)
+    update_repo(args)
+    print(json.dumps({"withdrawn": ref}))
+    return 0
+
+
+# ---------------------------------------------------------------- operator
+
+def apps_repo(args: argparse.Namespace) -> str:
+    value = args.apps_repo or os.environ.get(APPS_REPO_ENV, "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
+        raise SgzError(f"set --apps-repo OWNER/NAME or {APPS_REPO_ENV}")
+    return value
+
+
+def cmd_app_publish(args: argparse.Namespace) -> int:
+    require("gh")
+    policy = sgz_policy.load_policy(args.policy)
+    bundle = Path(args.bundle)
+    with tempfile.TemporaryDirectory(prefix="sgz-") as tmp:
+        info, problems, _ = inspect(bundle, policy, Path(tmp))
+    if problems:
+        raise SgzError("bundle refused by policy:\n  - " + "\n  - ".join(problems))
+    repo = apps_repo(args)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
+    tag = f"upload/{info['id']}/{info['version']}/{stamp}"
+    run("gh", "release", "create", tag, str(bundle), "--repo", repo, "--prerelease",
+        "--title", f"{info['name']} {info['version']} upload",
+        "--notes", f"Uploaded for the {args.channel} channel. Signed and published by the {WORKFLOW} workflow.")
+    run("gh", "workflow", "run", WORKFLOW, "--repo", repo, "-f", "operation=publish",
+        "-f", f"release={tag}", "-f", f"channel={args.channel}")
+    print(f"Uploaded {info['id']} {info['version']}; the signing workflow is publishing it to {args.channel}.")
+    print(f"Follow it with: gh run list --repo {repo} --workflow {WORKFLOW}")
+    return 0
+
+
+def cmd_app_promote(args: argparse.Namespace) -> int:
+    require("gh")
+    repo = apps_repo(args)
+    run("gh", "workflow", "run", WORKFLOW, "--repo", repo, "-f", "operation=promote", "-f", f"app={args.app_id}")
+    print(f"Promoting {args.app_id} from beta to stable.")
+    return 0
+
+
+def cmd_app_withdraw(args: argparse.Namespace) -> int:
+    require("gh")
+    repo = apps_repo(args)
+    run("gh", "workflow", "run", WORKFLOW, "--repo", repo, "-f", "operation=withdraw",
+        "-f", f"app={args.app_id}", "-f", f"channel={args.channel}")
+    print(f"Withdrawing {args.app_id} from {args.channel}; devices will remove it on their next refresh.")
+    return 0
+
+
+def cmd_keygen(args: argparse.Namespace) -> int:
+    require("gpg")
+    home = Path(args.dir)
+    if home.exists() and any(home.iterdir()):
+        raise SgzError(f"{home} is not empty; refusing to overwrite an existing key")
+    home.mkdir(parents=True, mode=0o700, exist_ok=True)
+    run("gpg", f"--homedir={home}", "--batch", "--passphrase", "", "--quick-gen-key",
+        "ServerGodz Apps <apps@servergodz.co.uk>", "ed25519", "sign", "never")
+    fingerprint = next(line.split(":")[9] for line in run("gpg", f"--homedir={home}", "--with-colons", "--list-secret-keys").splitlines() if line.startswith("fpr:"))
+    (home / "public.gpg").write_bytes(subprocess.run(["gpg", f"--homedir={home}", "--export", fingerprint], capture_output=True, check=True).stdout)
+    (home / "private.asc").write_bytes(subprocess.run(["gpg", f"--homedir={home}", "--export-secret-keys", "--armor", fingerprint], capture_output=True, check=True).stdout)
+    os.chmod(home / "private.asc", 0o600)
+    print(f"Signing key {fingerprint} created in {home}")
+    print("Store it as GitHub Actions secrets on the apps repository (run these yourself):")
+    print(f"  gh secret set SGZ_GPG_PRIVATE_KEY --repo OWNER/NAME < {home / 'private.asc'}")
+    print(f"  gh secret set SGZ_GPG_KEY_ID --repo OWNER/NAME --body {fingerprint}")
+    print(f"Then keep {home} offline as your backup and delete private.asc from this machine.")
+    return 0
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sgz", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--policy", help="policy.json (default: marketplace/policy.json)")
+    groups = parser.add_subparsers(dest="group", required=True)
+
+    app = groups.add_parser("app").add_subparsers(dest="command", required=True)
+    p = app.add_parser("check"); p.add_argument("bundle"); p.add_argument("--json", action="store_true"); p.set_defaults(func=cmd_app_check)
+    p = app.add_parser("publish"); p.add_argument("bundle"); p.add_argument("--channel", default="beta", choices=["beta", "stable"]); p.add_argument("--apps-repo"); p.set_defaults(func=cmd_app_publish)
+    p = app.add_parser("promote"); p.add_argument("app_id"); p.add_argument("--apps-repo"); p.set_defaults(func=cmd_app_promote)
+    p = app.add_parser("withdraw"); p.add_argument("app_id"); p.add_argument("--channel", required=True, choices=["beta", "stable"]); p.add_argument("--apps-repo"); p.set_defaults(func=cmd_app_withdraw)
+
+    repo = groups.add_parser("repo").add_subparsers(dest="command", required=True)
+    def signed(sub: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        sub.add_argument("repo"); sub.add_argument("--gpg-homedir", required=True); sub.add_argument("--gpg-key", required=True)
+        return sub
+    p = signed(repo.add_parser("init")); p.add_argument("--url", required=True); p.set_defaults(func=cmd_repo_init)
+    p = signed(repo.add_parser("add")); p.add_argument("bundle"); p.add_argument("--channel", default="beta", choices=["beta", "stable"]); p.set_defaults(func=cmd_repo_add)
+    p = signed(repo.add_parser("promote")); p.add_argument("app_id"); p.set_defaults(func=cmd_repo_promote)
+    p = signed(repo.add_parser("withdraw")); p.add_argument("app_id"); p.add_argument("--channel", required=True, choices=["beta", "stable"]); p.add_argument("--reason", default="Withdrawn by ServerGodz"); p.set_defaults(func=cmd_repo_withdraw)
+
+    p = groups.add_parser("keygen"); p.add_argument("dir"); p.set_defaults(func=cmd_keygen)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except SgzError as error:
+        print(f"sgz: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
