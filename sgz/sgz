@@ -136,7 +136,21 @@ def gpg_args(args: argparse.Namespace) -> list[str]:
     return [f"--gpg-sign={args.gpg_key}", f"--gpg-homedir={args.gpg_homedir}"]
 
 
+# Directories an OSTree repository needs. Git does not keep empty directories,
+# so a repository checked out from the Pages branch may be missing them.
+REPO_DIRS = ("objects", "refs/heads", "refs/mirrors", "refs/remotes", "state", "tmp/cache", "extensions")
+
+
+def ensure_layout(repo: Path | str) -> None:
+    repo = Path(repo)
+    if not (repo / "config").is_file():
+        raise SgzError(f"{repo} is not a repository (run sgz repo init)")
+    for name in REPO_DIRS:
+        (repo / name).mkdir(parents=True, exist_ok=True)
+
+
 def update_repo(args: argparse.Namespace) -> None:
+    ensure_layout(args.repo)
     run("flatpak", "build-update-repo", *gpg_args(args), "--title=ServerGodz Apps",
         "--generate-static-deltas", "--prune", "--prune-depth=3", str(args.repo))
 
@@ -170,6 +184,7 @@ def app_ref(app_id: str, channel: str, policy: dict) -> str:
 
 def cmd_repo_add(args: argparse.Namespace) -> int:
     policy = sgz_policy.load_policy(args.policy)
+    ensure_layout(args.repo)
     with tempfile.TemporaryDirectory(prefix="sgz-") as tmp:
         info, problems, inspect_repo = inspect(Path(args.bundle), policy, Path(tmp))
         if problems:
@@ -185,6 +200,7 @@ def cmd_repo_add(args: argparse.Namespace) -> int:
 
 def cmd_repo_promote(args: argparse.Namespace) -> int:
     policy = sgz_policy.load_policy(args.policy)
+    ensure_layout(args.repo)
     source, target = app_ref(args.app_id, "beta", policy), app_ref(args.app_id, "stable", policy)
     if source not in run("ostree", "refs", f"--repo={args.repo}").split():
         raise SgzError(f"{args.app_id} has no beta build to promote")
@@ -197,6 +213,7 @@ def cmd_repo_promote(args: argparse.Namespace) -> int:
 
 def cmd_repo_withdraw(args: argparse.Namespace) -> int:
     policy = sgz_policy.load_policy(args.policy)
+    ensure_layout(args.repo)
     ref = app_ref(args.app_id, args.channel, policy)
     run("flatpak", "build-commit-from", *gpg_args(args), f"--src-ref={ref}",
         f"--end-of-life={args.reason}", f"--subject=Withdraw {args.app_id}", "--no-update-summary", str(args.repo), ref)

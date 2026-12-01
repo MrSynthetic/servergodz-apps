@@ -24,6 +24,12 @@ on:
 permissions:
   contents: write
 
+# GitHub's default "bash -e" ignores a failure on the left of a pipe; with
+# pipefail a failed sgz step fails the run instead of publishing nothing.
+defaults:
+  run:
+    shell: bash
+
 # One writer at a time: every operation rewrites the signed summary.
 concurrency:
   group: servergodz-apps-repo
